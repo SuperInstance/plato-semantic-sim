@@ -1,8 +1,11 @@
 [package]
 name = "plato-semantic-sim"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Semantic similarity engine — cosine, Euclidean, Jaccard, batch comparison, clustering"
+description = "Brute-force similarity search and k-means over vectors you supply"
+repository = "https://github.com/SuperInstance/plato-semantic-sim"
+readme = "README.md"
+exclude = ["target/", ".github/", "pyproject.toml", "ARCHITECTURE.md", "src/plato_semantic_sim/"]
 license = "MIT"
 
 [dependencies]

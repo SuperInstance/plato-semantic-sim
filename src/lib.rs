@@ -414,7 +414,7 @@ pub fn jaccard_similarity(a: &[f64], b: &[f64]) -> Option<f64> {
     let pairs = || a.iter().zip(b).map(|(x, y)| (*x != 0.0, *y != 0.0));
     let union = pairs().filter(|&(x, y)| x || y).count();
     let both = pairs().filter(|&(x, y)| x && y).count();
-    (union > 0).then(|| both as f64 / union as f64)
+    (union > 0).then_some(both as f64 / union as f64)
 }
 
 /// `None` for unequal lengths or non-finite values.

@@ -77,8 +77,12 @@ pub struct SimConfig {
 
 impl Default for SimConfig {
     fn default() -> Self {
-        Self { metric: SimilarityMetric::Cosine, dimensions: 128,
-               max_results: 50, normalize: true }
+        Self {
+            metric: SimilarityMetric::Cosine,
+            dimensions: 128,
+            max_results: 50,
+            normalize: true,
+        }
     }
 }
 
@@ -91,19 +95,34 @@ pub struct SemanticSim {
 
 impl SemanticSim {
     pub fn new(config: SimConfig) -> Self {
-        Self { config, embeddings: HashMap::new(), comparison_count: 0 }
+        Self {
+            config,
+            embeddings: HashMap::new(),
+            comparison_count: 0,
+        }
     }
 
     /// Add an embedding.
-    pub fn add(&mut self, id: &str, vector: Vec<f64>, label: &str,
-               metadata: HashMap<String, String>) {
+    pub fn add(
+        &mut self,
+        id: &str,
+        vector: Vec<f64>,
+        label: &str,
+        metadata: HashMap<String, String>,
+    ) {
         let mut vec = vector;
         if self.config.normalize {
             vec = normalize(&vec);
         }
-        self.embeddings.insert(id.to_string(), Embedding {
-            id: id.to_string(), vector: vec, label: label.to_string(), metadata
-        });
+        self.embeddings.insert(
+            id.to_string(),
+            Embedding {
+                id: id.to_string(),
+                vector: vec,
+                label: label.to_string(),
+                metadata,
+            },
+        );
     }
 
     /// Add multiple embeddings.
@@ -121,7 +140,9 @@ impl SemanticSim {
         }
         let k = top_k.min(self.config.max_results).max(1);
         let metric = self.config.metric.clone();
-        let mut results: Vec<SimilarityResult> = self.embeddings.values()
+        let mut results: Vec<SimilarityResult> = self
+            .embeddings
+            .values()
             .map(|emb| {
                 let score = match metric {
                     SimilarityMetric::Cosine => cosine_similarity(&query, &emb.vector),
@@ -130,17 +151,29 @@ impl SemanticSim {
                     SimilarityMetric::DotProduct => dot_product(&query, &emb.vector),
                     SimilarityMetric::Manhattan => -manhattan_distance(&query, &emb.vector),
                 };
-                SimilarityResult { id: emb.id.clone(), score, label: emb.label.clone() }
+                SimilarityResult {
+                    id: emb.id.clone(),
+                    score,
+                    label: emb.label.clone(),
+                }
             })
             .collect();
         self.comparison_count += results.len() as u64;
         // Sort by similarity (descending for cosine/dot, ascending for euclidean/manhattan)
         match self.config.metric {
             SimilarityMetric::Cosine | SimilarityMetric::DotProduct | SimilarityMetric::Jaccard => {
-                results.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+                results.sort_by(|a, b| {
+                    b.score
+                        .partial_cmp(&a.score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
             }
             SimilarityMetric::Euclidean | SimilarityMetric::Manhattan => {
-                results.sort_by(|a, b| a.score.partial_cmp(&b.score).unwrap_or(std::cmp::Ordering::Equal));
+                results.sort_by(|a, b| {
+                    a.score
+                        .partial_cmp(&b.score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
             }
         }
         results.truncate(k);
@@ -176,10 +209,14 @@ impl SemanticSim {
     /// Simple K-means clustering.
     pub fn cluster(&mut self, k: usize, max_iterations: usize) -> Vec<Cluster> {
         let ids: Vec<String> = self.embeddings.keys().cloned().collect();
-        if ids.len() < k { return Vec::new(); }
+        if ids.len() < k {
+            return Vec::new();
+        }
 
         // Initialize centroids (first k embeddings)
-        let mut centroids: Vec<Vec<f64>> = ids.iter().take(k)
+        let mut centroids: Vec<Vec<f64>> = ids
+            .iter()
+            .take(k)
             .filter_map(|id| self.embeddings.get(id).map(|e| e.vector.clone()))
             .collect();
         let mut assignments: Vec<usize> = vec![0; ids.len()];
@@ -201,7 +238,9 @@ impl SemanticSim {
             }
             // Update centroids
             for c in 0..k {
-                let members: Vec<&Vec<f64>> = ids.iter().enumerate()
+                let members: Vec<&Vec<f64>> = ids
+                    .iter()
+                    .enumerate()
                     .filter(|(i, _)| assignments[*i] == c)
                     .filter_map(|(_, id)| self.embeddings.get(id).map(|e| &e.vector))
                     .collect();
@@ -224,12 +263,17 @@ impl SemanticSim {
         // Build clusters
         let mut clusters = Vec::new();
         for c in 0..k {
-            let members: Vec<String> = ids.iter().enumerate()
+            let members: Vec<String> = ids
+                .iter()
+                .enumerate()
                 .filter(|(i, _)| assignments[*i] == c)
                 .map(|(_, id)| id.clone())
                 .collect();
-            clusters.push(Cluster { centroid: centroids[c].clone(),
-                                   members: members.clone(), size: members.len() });
+            clusters.push(Cluster {
+                centroid: centroids[c].clone(),
+                members: members.clone(),
+                size: members.len(),
+            });
         }
         clusters.sort_by(|a, b| b.size.cmp(&a.size));
         clusters
@@ -252,7 +296,11 @@ impl SemanticSim {
 
     /// Dimension count of stored embeddings.
     pub fn dimensions(&self) -> usize {
-        self.embeddings.values().next().map(|e| e.vector.len()).unwrap_or(0)
+        self.embeddings
+            .values()
+            .next()
+            .map(|e| e.vector.len())
+            .unwrap_or(0)
     }
 
     fn compute_similarity(&self, a: &[f64], b: &[f64]) -> f64 {
@@ -266,10 +314,12 @@ impl SemanticSim {
     }
 
     pub fn stats(&self) -> SimStats {
-        SimStats { embeddings: self.embeddings.len(),
-                   dimensions: self.dimensions(),
-                   comparisons: self.comparison_count,
-                   metric: self.config.metric.clone() }
+        SimStats {
+            embeddings: self.embeddings.len(),
+            dimensions: self.dimensions(),
+            comparisons: self.comparison_count,
+            metric: self.config.metric.clone(),
+        }
     }
 }
 
@@ -288,13 +338,19 @@ pub fn cosine_similarity(a: &[f64], b: &[f64]) -> f64 {
     let dot = dot_product(a, b);
     let mag_a = magnitude(a);
     let mag_b = magnitude(b);
-    if mag_a == 0.0 || mag_b == 0.0 { return 0.0; }
+    if mag_a == 0.0 || mag_b == 0.0 {
+        return 0.0;
+    }
     (dot / (mag_a * mag_b)).clamp(-1.0, 1.0)
 }
 
 /// Euclidean distance.
 pub fn euclidean_distance(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b.iter()).map(|(x, y)| (x - y).powi(2)).sum::<f64>().sqrt()
+    a.iter()
+        .zip(b.iter())
+        .map(|(x, y)| (x - y).powi(2))
+        .sum::<f64>()
+        .sqrt()
 }
 
 /// Manhattan distance.
@@ -304,11 +360,23 @@ pub fn manhattan_distance(a: &[f64], b: &[f64]) -> f64 {
 
 /// Jaccard similarity (based on non-zero dimensions).
 pub fn jaccard_similarity(a: &[f64], b: &[f64]) -> f64 {
-    let set_a: HashSet<usize> = a.iter().enumerate().filter(|(_, &v)| v != 0.0).map(|(i, _)| i).collect();
-    let set_b: HashSet<usize> = b.iter().enumerate().filter(|(_, &v)| v != 0.0).map(|(i, _)| i).collect();
+    let set_a: HashSet<usize> = a
+        .iter()
+        .enumerate()
+        .filter(|(_, &v)| v != 0.0)
+        .map(|(i, _)| i)
+        .collect();
+    let set_b: HashSet<usize> = b
+        .iter()
+        .enumerate()
+        .filter(|(_, &v)| v != 0.0)
+        .map(|(i, _)| i)
+        .collect();
     let intersection = set_a.intersection(&set_b).count();
     let union = set_a.union(&set_b).count();
-    if union == 0 { return 0.0; }
+    if union == 0 {
+        return 0.0;
+    }
     intersection as f64 / union as f64
 }
 
@@ -325,7 +393,9 @@ pub fn magnitude(v: &[f64]) -> f64 {
 /// Normalize vector to unit length.
 pub fn normalize(v: &[f64]) -> Vec<f64> {
     let mag = magnitude(v);
-    if mag == 0.0 { return v.to_vec(); }
+    if mag == 0.0 {
+        return v.to_vec();
+    }
     v.iter().map(|x| x / mag).collect()
 }
 

@@ -29,7 +29,46 @@
 //! give ~100x speedup. We'd add it as an optional feature behind a `SimBackend` trait.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+
+/// Most ids [`SemanticSim::similarity_matrix`] takes.
+pub const MAX_MATRIX_IDS: usize = 5_000;
+/// Most rounds [`SemanticSim::cluster`] runs.
+pub const MAX_ITERATIONS: usize = 1_000;
+
+/// Why a call could not be answered.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SimError {
+    /// An empty, non-finite or (for cosine and Jaccard) all-zero vector.
+    BadVector,
+    /// Vectors of different length.
+    DimensionMismatch { expected: usize, actual: usize },
+    /// No embedding has this id.
+    UnknownId(String),
+    /// `k` is zero or above the number of embeddings.
+    BadClusterCount,
+    /// More ids than [`MAX_MATRIX_IDS`].
+    TooLarge,
+    /// The score does not fit in an `f64`.
+    Overflow,
+}
+
+impl std::fmt::Display for SimError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SimError::BadVector => write!(f, "empty, non-finite or all-zero vector"),
+            SimError::DimensionMismatch { expected, actual } => {
+                write!(f, "expected {expected} dimensions, got {actual}")
+            }
+            SimError::UnknownId(id) => write!(f, "unknown id {id}"),
+            SimError::BadClusterCount => write!(f, "k must be between 1 and the number stored"),
+            SimError::TooLarge => write!(f, "too many ids"),
+            SimError::Overflow => write!(f, "score overflows"),
+        }
+    }
+}
+
+impl std::error::Error for SimError {}
 
 /// A vector with an identifier.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,15 +109,17 @@ pub struct Cluster {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SimConfig {
     pub metric: SimilarityMetric,
-    pub dimensions: usize,
     pub max_results: usize,
     pub normalize: bool,
 }
 
 impl Default for SimConfig {
     fn default() -> Self {
-        Self { metric: SimilarityMetric::Cosine, dimensions: 128,
-               max_results: 50, normalize: true }
+        Self {
+            metric: SimilarityMetric::Cosine,
+            max_results: 50,
+            normalize: true,
+        }
     }
 }
 
@@ -91,151 +132,179 @@ pub struct SemanticSim {
 
 impl SemanticSim {
     pub fn new(config: SimConfig) -> Self {
-        Self { config, embeddings: HashMap::new(), comparison_count: 0 }
+        Self {
+            config,
+            embeddings: HashMap::new(),
+            comparison_count: 0,
+        }
     }
 
     /// Add an embedding.
-    pub fn add(&mut self, id: &str, vector: Vec<f64>, label: &str,
-               metadata: HashMap<String, String>) {
-        let mut vec = vector;
-        if self.config.normalize {
-            vec = normalize(&vec);
+    /// Check a vector against the metric and the stored length, and normalise it
+    /// if the configuration says so.
+    fn prepare(&self, vector: &[f64]) -> Result<Vec<f64>, SimError> {
+        if vector.is_empty() || !vector.iter().all(|x| x.is_finite()) {
+            return Err(SimError::BadVector);
         }
-        self.embeddings.insert(id.to_string(), Embedding {
-            id: id.to_string(), vector: vec, label: label.to_string(), metadata
-        });
+        let directional = matches!(
+            self.config.metric,
+            SimilarityMetric::Cosine | SimilarityMetric::Jaccard
+        );
+        if directional && vector.iter().all(|&x| x == 0.0) {
+            return Err(SimError::BadVector);
+        }
+        if let Some(first) = self.embeddings.values().next() {
+            same_length(&first.vector, vector)?;
+        }
+        Ok(if self.config.normalize {
+            normalize(vector)
+        } else {
+            vector.to_vec()
+        })
     }
 
-    /// Add multiple embeddings.
-    pub fn add_batch(&mut self, embeddings: Vec<(String, Vec<f64>, String)>) {
+    /// Store a vector, replacing any with the same id.
+    pub fn add(
+        &mut self,
+        id: &str,
+        vector: Vec<f64>,
+        label: &str,
+        metadata: HashMap<String, String>,
+    ) -> Result<(), SimError> {
+        let vector = self.prepare(&vector)?;
+        self.embeddings.insert(
+            id.to_string(),
+            Embedding {
+                id: id.to_string(),
+                vector,
+                label: label.to_string(),
+                metadata,
+            },
+        );
+        Ok(())
+    }
+
+    /// Add in order. Stops at the first bad vector; those before it stay.
+    pub fn add_batch(
+        &mut self,
+        embeddings: Vec<(String, Vec<f64>, String)>,
+    ) -> Result<(), SimError> {
         for (id, vector, label) in embeddings {
-            self.add(&id, vector, &label, HashMap::new());
+            self.add(&id, vector, &label, HashMap::new())?;
         }
+        Ok(())
     }
 
-    /// Find most similar embeddings to a query vector.
-    pub fn find_similar(&mut self, query: &[f64], top_k: usize) -> Vec<SimilarityResult> {
-        let mut query = query.to_vec();
-        if self.config.normalize {
-            query = normalize(&query);
+    /// The `top_k` nearest (at most `max_results`), best first. Scores are
+    /// higher-is-better: distances are returned negated.
+    pub fn find_similar(
+        &mut self,
+        query: &[f64],
+        top_k: usize,
+    ) -> Result<Vec<SimilarityResult>, SimError> {
+        let query = self.prepare(query)?;
+        let mut results = Vec::with_capacity(self.embeddings.len());
+        for emb in self.embeddings.values() {
+            results.push(SimilarityResult {
+                id: emb.id.clone(),
+                score: self.compute_similarity(&query, &emb.vector)?,
+                label: emb.label.clone(),
+            });
         }
-        let k = top_k.min(self.config.max_results).max(1);
-        let metric = self.config.metric.clone();
-        let mut results: Vec<SimilarityResult> = self.embeddings.values()
-            .map(|emb| {
-                let score = match metric {
-                    SimilarityMetric::Cosine => cosine_similarity(&query, &emb.vector),
-                    SimilarityMetric::Euclidean => -euclidean_distance(&query, &emb.vector),
-                    SimilarityMetric::Jaccard => jaccard_similarity(&query, &emb.vector),
-                    SimilarityMetric::DotProduct => dot_product(&query, &emb.vector),
-                    SimilarityMetric::Manhattan => -manhattan_distance(&query, &emb.vector),
-                };
-                SimilarityResult { id: emb.id.clone(), score, label: emb.label.clone() }
-            })
-            .collect();
         self.comparison_count += results.len() as u64;
-        // Sort by similarity (descending for cosine/dot, ascending for euclidean/manhattan)
-        match self.config.metric {
-            SimilarityMetric::Cosine | SimilarityMetric::DotProduct | SimilarityMetric::Jaccard => {
-                results.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-            }
-            SimilarityMetric::Euclidean | SimilarityMetric::Manhattan => {
-                results.sort_by(|a, b| a.score.partial_cmp(&b.score).unwrap_or(std::cmp::Ordering::Equal));
-            }
-        }
-        results.truncate(k);
-        results
+        results.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+        results.truncate(top_k.min(self.config.max_results));
+        Ok(results)
     }
 
-    /// Compare two specific embeddings.
-    pub fn compare(&mut self, id_a: &str, id_b: &str) -> f64 {
-        let vec_a = self.embeddings.get(id_a).map(|e| e.vector.clone());
-        let vec_b = self.embeddings.get(id_b).map(|e| e.vector.clone());
-        match (vec_a, vec_b) {
-            (Some(a), Some(b)) => {
-                self.comparison_count += 1;
-                self.compute_similarity(&a, &b)
-            }
-            _ => 0.0,
-        }
+    pub fn compare(&mut self, id_a: &str, id_b: &str) -> Result<f64, SimError> {
+        let get = |id: &str| {
+            self.embeddings
+                .get(id)
+                .ok_or_else(|| SimError::UnknownId(id.to_string()))
+        };
+        let score = self.compute_similarity(&get(id_a)?.vector, &get(id_b)?.vector)?;
+        self.comparison_count += 1;
+        Ok(score)
     }
 
-    /// Batch pairwise similarity matrix.
-    pub fn similarity_matrix(&mut self, ids: &[String]) -> Vec<Vec<f64>> {
+    pub fn similarity_matrix(&mut self, ids: &[String]) -> Result<Vec<Vec<f64>>, SimError> {
+        if ids.len() > MAX_MATRIX_IDS {
+            return Err(SimError::TooLarge);
+        }
         let mut matrix = vec![vec![0.0; ids.len()]; ids.len()];
         for i in 0..ids.len() {
             for j in i..ids.len() {
-                let score = self.compare(&ids[i], &ids[j]);
+                let score = self.compare(&ids[i], &ids[j])?;
                 matrix[i][j] = score;
                 matrix[j][i] = score;
             }
         }
-        matrix
+        Ok(matrix)
     }
 
-    /// Simple K-means clustering.
-    pub fn cluster(&mut self, k: usize, max_iterations: usize) -> Vec<Cluster> {
-        let ids: Vec<String> = self.embeddings.keys().cloned().collect();
-        if ids.len() < k { return Vec::new(); }
+    /// k-means by Euclidean distance, starting from the first `k` ids in sorted
+    /// order. Runs until the assignment stops changing or `max_iterations`
+    /// (at most [`MAX_ITERATIONS`]) is reached.
+    pub fn cluster(&mut self, k: usize, max_iterations: usize) -> Result<Vec<Cluster>, SimError> {
+        let mut ids: Vec<&String> = self.embeddings.keys().collect();
+        ids.sort();
+        if k == 0 || k > ids.len() {
+            return Err(SimError::BadClusterCount);
+        }
+        let vectors: Vec<&Vec<f64>> = ids.iter().map(|id| &self.embeddings[*id].vector).collect();
+        let nearest = |v: &[f64], centroids: &[Vec<f64>]| {
+            let distance: Vec<f64> = centroids.iter().map(|c| euclid(v, c)).collect();
+            (0..distance.len())
+                .min_by(|&a, &b| distance[a].total_cmp(&distance[b]))
+                .unwrap_or(0)
+        };
 
-        // Initialize centroids (first k embeddings)
-        let mut centroids: Vec<Vec<f64>> = ids.iter().take(k)
-            .filter_map(|id| self.embeddings.get(id).map(|e| e.vector.clone()))
-            .collect();
-        let mut assignments: Vec<usize> = vec![0; ids.len()];
-
-        for _ in 0..max_iterations {
-            // Assign each embedding to nearest centroid
-            for (i, id) in ids.iter().enumerate() {
-                let vec = &self.embeddings[id].vector;
-                let mut best_cluster = 0;
-                let mut best_dist = f64::INFINITY;
-                for (c, centroid) in centroids.iter().enumerate() {
-                    let dist = euclidean_distance(vec, centroid);
-                    if dist < best_dist {
-                        best_dist = dist;
-                        best_cluster = c;
-                    }
-                }
-                assignments[i] = best_cluster;
-            }
-            // Update centroids
-            for c in 0..k {
-                let members: Vec<&Vec<f64>> = ids.iter().enumerate()
-                    .filter(|(i, _)| assignments[*i] == c)
-                    .filter_map(|(_, id)| self.embeddings.get(id).map(|e| &e.vector))
+        let mut centroids: Vec<Vec<f64>> = vectors[..k].iter().map(|v| (*v).clone()).collect();
+        let mut assignments: Vec<usize> = vectors.iter().map(|v| nearest(v, &centroids)).collect();
+        for _ in 0..max_iterations.min(MAX_ITERATIONS) {
+            for (c, centroid) in centroids.iter_mut().enumerate() {
+                let members: Vec<&Vec<f64>> = vectors
+                    .iter()
+                    .zip(&assignments)
+                    .filter(|(_, &a)| a == c)
+                    .map(|(v, _)| *v)
                     .collect();
                 if !members.is_empty() {
-                    let dims = members[0].len();
-                    let mut new_centroid = vec![0.0; dims];
-                    for member in &members {
-                        for d in 0..dims {
-                            new_centroid[d] += member[d];
-                        }
+                    let count = members.len() as f64;
+                    for (d, value) in centroid.iter_mut().enumerate() {
+                        *value = members.iter().map(|m| m[d] / count).sum();
                     }
-                    for d in 0..dims {
-                        new_centroid[d] /= members.len() as f64;
-                    }
-                    centroids[c] = new_centroid;
                 }
             }
+            let next: Vec<usize> = vectors.iter().map(|v| nearest(v, &centroids)).collect();
+            if next == assignments {
+                break;
+            }
+            assignments = next;
         }
 
-        // Build clusters
-        let mut clusters = Vec::new();
-        for c in 0..k {
-            let members: Vec<String> = ids.iter().enumerate()
-                .filter(|(i, _)| assignments[*i] == c)
-                .map(|(_, id)| id.clone())
-                .collect();
-            clusters.push(Cluster { centroid: centroids[c].clone(),
-                                   members: members.clone(), size: members.len() });
-        }
-        clusters.sort_by(|a, b| b.size.cmp(&a.size));
-        clusters
+        let mut clusters: Vec<Cluster> = centroids
+            .into_iter()
+            .enumerate()
+            .map(|(c, centroid)| {
+                let members: Vec<String> = ids
+                    .iter()
+                    .zip(&assignments)
+                    .filter(|(_, &a)| a == c)
+                    .map(|(id, _)| (*id).clone())
+                    .collect();
+                Cluster {
+                    centroid,
+                    size: members.len(),
+                    members,
+                }
+            })
+            .collect();
+        clusters.sort_by_key(|c| std::cmp::Reverse(c.size));
+        Ok(clusters)
     }
 
-    /// Get an embedding.
     pub fn get(&self, id: &str) -> Option<&Embedding> {
         self.embeddings.get(id)
     }
@@ -252,24 +321,33 @@ impl SemanticSim {
 
     /// Dimension count of stored embeddings.
     pub fn dimensions(&self) -> usize {
-        self.embeddings.values().next().map(|e| e.vector.len()).unwrap_or(0)
+        self.embeddings
+            .values()
+            .next()
+            .map(|e| e.vector.len())
+            .unwrap_or(0)
     }
 
-    fn compute_similarity(&self, a: &[f64], b: &[f64]) -> f64 {
+    fn compute_similarity(&self, a: &[f64], b: &[f64]) -> Result<f64, SimError> {
+        same_length(a, b)?;
         match self.config.metric {
             SimilarityMetric::Cosine => cosine_similarity(a, b),
-            SimilarityMetric::Euclidean => -euclidean_distance(a, b), // negate for sort order
+            SimilarityMetric::Euclidean => euclidean_distance(a, b).map(|d| -d),
             SimilarityMetric::Jaccard => jaccard_similarity(a, b),
             SimilarityMetric::DotProduct => dot_product(a, b),
-            SimilarityMetric::Manhattan => -manhattan_distance(a, b),
+            SimilarityMetric::Manhattan => manhattan_distance(a, b).map(|d| -d),
         }
+        .filter(|s| s.is_finite())
+        .ok_or(SimError::Overflow)
     }
 
     pub fn stats(&self) -> SimStats {
-        SimStats { embeddings: self.embeddings.len(),
-                   dimensions: self.dimensions(),
-                   comparisons: self.comparison_count,
-                   metric: self.config.metric.clone() }
+        SimStats {
+            embeddings: self.embeddings.len(),
+            dimensions: self.dimensions(),
+            comparisons: self.comparison_count,
+            metric: self.config.metric.clone(),
+        }
     }
 }
 
@@ -284,50 +362,86 @@ pub struct SimStats {
 // --- Vector operations ---
 
 /// Cosine similarity between two vectors.
-pub fn cosine_similarity(a: &[f64], b: &[f64]) -> f64 {
-    let dot = dot_product(a, b);
-    let mag_a = magnitude(a);
-    let mag_b = magnitude(b);
-    if mag_a == 0.0 || mag_b == 0.0 { return 0.0; }
-    (dot / (mag_a * mag_b)).clamp(-1.0, 1.0)
+fn same_length(a: &[f64], b: &[f64]) -> Result<(), SimError> {
+    if a.len() == b.len() {
+        Ok(())
+    } else {
+        Err(SimError::DimensionMismatch {
+            expected: a.len(),
+            actual: b.len(),
+        })
+    }
 }
 
-/// Euclidean distance.
-pub fn euclidean_distance(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b.iter()).map(|(x, y)| (x - y).powi(2)).sum::<f64>().sqrt()
+fn euclid(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).fold(0.0f64, |d, (x, y)| d.hypot(x - y))
 }
 
-/// Manhattan distance.
-pub fn manhattan_distance(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).sum()
+/// Equal lengths and finite values, or the answer is not known.
+fn comparable(a: &[f64], b: &[f64]) -> bool {
+    a.len() == b.len() && a.iter().chain(b).all(|x| x.is_finite())
 }
 
-/// Jaccard similarity (based on non-zero dimensions).
-pub fn jaccard_similarity(a: &[f64], b: &[f64]) -> f64 {
-    let set_a: HashSet<usize> = a.iter().enumerate().filter(|(_, &v)| v != 0.0).map(|(i, _)| i).collect();
-    let set_b: HashSet<usize> = b.iter().enumerate().filter(|(_, &v)| v != 0.0).map(|(i, _)| i).collect();
-    let intersection = set_a.intersection(&set_b).count();
-    let union = set_a.union(&set_b).count();
-    if union == 0 { return 0.0; }
-    intersection as f64 / union as f64
+/// `None` for unequal lengths, non-finite values or a zero vector.
+pub fn cosine_similarity(a: &[f64], b: &[f64]) -> Option<f64> {
+    if !comparable(a, b) || magnitude(a) == 0.0 || magnitude(b) == 0.0 {
+        return None;
+    }
+    let dot: f64 = normalize(a)
+        .iter()
+        .zip(normalize(b))
+        .map(|(x, y)| x * y)
+        .sum();
+    Some(dot.clamp(-1.0, 1.0))
 }
 
-/// Dot product.
-pub fn dot_product(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+/// `None` for unequal lengths or non-finite values.
+pub fn euclidean_distance(a: &[f64], b: &[f64]) -> Option<f64> {
+    comparable(a, b).then(|| euclid(a, b))
 }
 
-/// Vector magnitude.
+/// `None` for unequal lengths or non-finite values.
+pub fn manhattan_distance(a: &[f64], b: &[f64]) -> Option<f64> {
+    comparable(a, b).then(|| a.iter().zip(b).map(|(x, y)| (x - y).abs()).sum())
+}
+
+/// Jaccard index of the sets of non-zero positions; `None` when both are empty,
+/// the lengths differ or a value is non-finite.
+pub fn jaccard_similarity(a: &[f64], b: &[f64]) -> Option<f64> {
+    if !comparable(a, b) {
+        return None;
+    }
+    let pairs = || a.iter().zip(b).map(|(x, y)| (*x != 0.0, *y != 0.0));
+    let union = pairs().filter(|&(x, y)| x || y).count();
+    let both = pairs().filter(|&(x, y)| x && y).count();
+    (union > 0).then_some(both as f64 / union as f64)
+}
+
+/// `None` for unequal lengths or non-finite values.
+pub fn dot_product(a: &[f64], b: &[f64]) -> Option<f64> {
+    comparable(a, b).then(|| a.iter().zip(b).map(|(x, y)| x * y).sum())
+}
+
+/// Euclidean length, without overflow on the way.
 pub fn magnitude(v: &[f64]) -> f64 {
-    v.iter().map(|x| x * x).sum::<f64>().sqrt()
+    v.iter().fold(0.0f64, |m, x| m.hypot(*x))
 }
 
-/// Normalize vector to unit length.
+/// Scale to length 1; a zero vector is returned unchanged.
 pub fn normalize(v: &[f64]) -> Vec<f64> {
-    let mag = magnitude(v);
-    if mag == 0.0 { return v.to_vec(); }
-    v.iter().map(|x| x / mag).collect()
+    // Divide by the largest entry first so the length cannot overflow.
+    let largest = v.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    if largest == 0.0 {
+        return v.to_vec();
+    }
+    let scaled: Vec<f64> = v.iter().map(|x| x / largest).collect();
+    let length = magnitude(&scaled);
+    scaled.iter().map(|x| x / length).collect()
 }
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
 
 #[cfg(test)]
 mod tests {
@@ -337,26 +451,29 @@ mod tests {
     fn test_cosine_similarity() {
         let a = vec![1.0, 0.0, 0.0];
         let b = vec![1.0, 0.0, 0.0];
-        assert!((cosine_similarity(&a, &b) - 1.0).abs() < 1e-10);
+        assert!((cosine_similarity(&a, &b).unwrap() - 1.0).abs() < 1e-10);
 
         let c = vec![0.0, 1.0, 0.0];
-        assert!((cosine_similarity(&a, &c) - 0.0).abs() < 1e-10);
+        assert!((cosine_similarity(&a, &c).unwrap() - 0.0).abs() < 1e-10);
     }
 
     #[test]
     fn test_euclidean_distance() {
         let a = vec![0.0, 0.0, 0.0];
         let b = vec![3.0, 4.0, 0.0];
-        assert!((euclidean_distance(&a, &b) - 5.0).abs() < 1e-10);
+        assert!((euclidean_distance(&a, &b).unwrap() - 5.0).abs() < 1e-10);
     }
 
     #[test]
     fn test_find_similar() {
         let mut sim = SemanticSim::new(SimConfig::default());
-        sim.add("a", vec![1.0, 0.0, 0.0], "x-axis", HashMap::new());
-        sim.add("b", vec![0.0, 1.0, 0.0], "y-axis", HashMap::new());
-        sim.add("c", vec![0.99, 0.1, 0.0], "near-x", HashMap::new());
-        let results = sim.find_similar(&[1.0, 0.0, 0.0], 2);
+        sim.add("a", vec![1.0, 0.0, 0.0], "x-axis", HashMap::new())
+            .unwrap();
+        sim.add("b", vec![0.0, 1.0, 0.0], "y-axis", HashMap::new())
+            .unwrap();
+        sim.add("c", vec![0.99, 0.1, 0.0], "near-x", HashMap::new())
+            .unwrap();
+        let results = sim.find_similar(&[1.0, 0.0, 0.0], 2).unwrap();
         assert_eq!(results[0].id, "a");
         assert_eq!(results[1].id, "c");
     }
@@ -364,20 +481,24 @@ mod tests {
     #[test]
     fn test_clustering() {
         let mut sim = SemanticSim::new(SimConfig::default());
-        sim.add("a", vec![1.0, 0.0], "cluster1", HashMap::new());
-        sim.add("b", vec![0.9, 0.1], "cluster1", HashMap::new());
-        sim.add("c", vec![0.0, 1.0], "cluster2", HashMap::new());
-        sim.add("d", vec![0.1, 0.9], "cluster2", HashMap::new());
-        let clusters = sim.cluster(2, 10);
+        sim.add("a", vec![1.0, 0.0], "cluster1", HashMap::new())
+            .unwrap();
+        sim.add("b", vec![0.9, 0.1], "cluster1", HashMap::new())
+            .unwrap();
+        sim.add("c", vec![0.0, 1.0], "cluster2", HashMap::new())
+            .unwrap();
+        sim.add("d", vec![0.1, 0.9], "cluster2", HashMap::new())
+            .unwrap();
+        let clusters = sim.cluster(2, 10).unwrap();
         assert_eq!(clusters.len(), 2);
     }
 
     #[test]
     fn test_similarity_matrix() {
         let mut sim = SemanticSim::new(SimConfig::default());
-        sim.add("a", vec![1.0, 0.0], "a", HashMap::new());
-        sim.add("b", vec![0.0, 1.0], "b", HashMap::new());
-        let matrix = sim.similarity_matrix(&["a".into(), "b".into()]);
+        sim.add("a", vec![1.0, 0.0], "a", HashMap::new()).unwrap();
+        sim.add("b", vec![0.0, 1.0], "b", HashMap::new()).unwrap();
+        let matrix = sim.similarity_matrix(&["a".into(), "b".into()]).unwrap();
         assert!((matrix[0][0] - 1.0).abs() < 1e-10); // self-similarity
         assert!((matrix[0][1] - 0.0).abs() < 1e-10); // orthogonal
     }
